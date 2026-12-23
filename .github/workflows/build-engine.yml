@@ -100,6 +100,15 @@ jobs:
         run: |
           set -euo pipefail
           sed -i "" "s/ | tail -3$//" port/metal-driver/build-ios.sh
+          # Newer renderers also ask the stand-in kernel for the title ID.
+          python3 - <<'PY'
+          path = "port/metal-driver/shim/xenia/kernel/kernel_state.h"
+          text = open(path).read()
+          line = "  UserModule* GetExecutableModule() { return &module_; }\n"
+          assert text.count(line) == 1, "kernel_state.h changed"
+          added = "  uint32_t title_id() const { return module_.title_id(); }\n"
+          open(path, "w").write(text.replace(line, line + added))
+          PY
           cat > build-renderer.sh <<'EOF'
           set -euo pipefail
           commit=$1
@@ -121,6 +130,7 @@ jobs:
             -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos \
             -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=26.0 \
             -DXENIA_ENABLE_LTO=OFF -DXENIA_BUILD_IOS_TRACE_APP=OFF \
+            -DXENIA_ENABLE_GPU_TRACE=OFF \
             -DXENIA_IOS_COMPATIBILITY_DATA_DIR="$PWD/build/data_repos/game-compatibility" \
             -DXENIA_IOS_HOST_SHADER_COMPILER="$tool"
           cmake --build build-ios --target \
@@ -146,7 +156,8 @@ jobs:
           echo "=== ERRORS (send these lines to Claude) ==="
           for f in renderer-*.txt; do
             echo "--- $f"
-            grep -nE 'error:|FAILED:|^FAIL|Undefined symbols|referenced from|CMake Error|fatal:' "$f" | cut -c1-260 | head -40 || true
+            grep -nE 'referenced from' "$f" | cut -c1-200 | head -15 || true
+            grep -nE 'error:|FAILED:|^FAIL|Undefined symbols|CMake Error|fatal:' "$f" | cut -c1-260 | head -25 || true
           done
           exit 1
 
