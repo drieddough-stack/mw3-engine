@@ -9,7 +9,8 @@ permissions:
 
 env:
   PORT_COMMIT: aa521e6
-  XENIOS_COMMIT: 88b5e789190f604ea3bd0ce593aa0ee120fb37cb
+  # Release 2.4.7 first, then an older version if that one does not build.
+  XENIOS_COMMITS: a743863e5a1d0c773e113d7ac262d81ee1bea1a2 4c5d9e72e7693374eb7b8ab94d6f6ecdf967e3ea
   REXGLUE_TAG: v0.13.1
   SDK_SHA256: 95f16657b5299140a8aabea1524bca9f0f6a8df6d97a002842225e958ac03578
   MOLTENVK_SHA256: b5d947b1660e6e9fed40b9cd2387e160aaab9e80b775c0cef7e14059405178c1
@@ -62,7 +63,15 @@ jobs:
             git -C port/local/rexglue-source apply "$PWD/$p"
           done
 
+      - name: Look for a saved runtime
+        id: runtime
+        uses: actions/cache/restore@v4
+        with:
+          path: port/local/rexglue-source/out/ios-arm64
+          key: runtime-v1-aa521e6
+
       - name: Build the runtime
+        if: steps.runtime.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           cd port
@@ -80,12 +89,25 @@ jobs:
             rexapu-sdl3 rexhid-sdl3 rexui-sdl3
           ls -la $src/out/ios-arm64
 
-      - name: Build the renderer
+      - name: Save the runtime for next time
+        if: steps.runtime.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: port/local/rexglue-source/out/ios-arm64
+          key: runtime-v1-aa521e6
+
+      - name: Build the renderer and Metal driver
         run: |
           set -euo pipefail
-          git clone --filter=blob:none --no-checkout https://github.com/xenios-jp/XeniOS.git xenios
-          cd xenios
-          git checkout "$XENIOS_COMMIT"
+          sed -i "" "s/ | tail -3$//" port/metal-driver/build-ios.sh
+          cat > build-renderer.sh <<'EOF'
+          set -euo pipefail
+          commit=$1
+          root=$PWD
+          tree=$root/xenios-${commit:0:9}
+          git clone --filter=blob:none --no-checkout https://github.com/xenios-jp/XeniOS.git "$tree"
+          cd "$tree"
+          git checkout -q "$commit"
           git submodule update --init --depth=1 -j4 \
             $(sed -n 's/^[[:space:]]*path = //p' .gitmodules \
               | grep -Ev '^third_party/(DirectXShaderCompiler|mesa)$')
@@ -104,19 +126,29 @@ jobs:
           cmake --build build-ios --target \
             xenia-gpu-metal xenia-gpu xenia-ui-metal xenia-ui xenia-base \
             glslang-spirv fmt snappy xxhash zlib-ng
-
-      - name: Build the Metal driver
-        run: |
-          set -euo pipefail
-          export XENIOS_SOURCE="$PWD/xenios" XENIOS_BUILD="$PWD/xenios/build-ios"
-          export REXGLUE_SDK="$PWD/dl/mac-arm64"
-          sed -i "" "s/ | tail -3$//" port/metal-driver/build-ios.sh
-          sh port/metal-driver/build-ios.sh 2>&1 | tee driver.log
-          if grep -E '^FAIL|, [1-9][0-9]* failed' driver.log; then
-            echo "::error::Some renderer files did not compile"
-            exit 1
-          fi
+          export XENIOS_SOURCE="$tree" XENIOS_BUILD="$tree/build-ios"
+          export REXGLUE_SDK="$root/dl/mac-arm64"
+          cd "$root"
+          log=driver-${commit:0:9}.log
+          sh port/metal-driver/build-ios.sh 2>&1 | tee "$log"
+          if grep -E '^FAIL|, [1-9][0-9]* failed' "$log"; then exit 1; fi
           test -s port/local/xenios-gpu/ios/librexgpu-xenos-metal.dylib
+          EOF
+          for commit in $XENIOS_COMMITS; do
+            echo "=== Trying renderer $commit"
+            if bash build-renderer.sh "$commit" 2>&1 | tee "renderer-${commit:0:9}.txt"; then
+              echo "=== Renderer $commit built"
+              exit 0
+            fi
+            # Objects from a failed version must not reach the next one.
+            if [ -d port/local/xenios-gpu ]; then mv port/local/xenios-gpu "failed-${commit:0:9}"; fi
+          done
+          echo "=== ERRORS (send these lines to Claude) ==="
+          for f in renderer-*.txt; do
+            echo "--- $f"
+            grep -nE 'error:|FAILED:|^FAIL|Undefined symbols|referenced from|CMake Error|fatal:' "$f" | cut -c1-260 | head -40 || true
+          done
+          exit 1
 
       - name: Package and publish the engine
         env:
