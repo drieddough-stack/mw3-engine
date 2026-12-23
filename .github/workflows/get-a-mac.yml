@@ -1,0 +1,66 @@
+name: Get a Mac
+
+# GitHub is short of Macs and cancels jobs that wait about 15 minutes.
+# This starts Build engine and restarts it only when no Mac ever picked it up.
+# It stops as soon as a Mac starts, so a real build error is never retried.
+on:
+  workflow_dispatch:
+
+permissions:
+  actions: write
+
+concurrency:
+  group: get-a-mac
+
+jobs:
+  keep-trying:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    env:A
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      BRANCH: ${{ github.ref_name }}
+    steps:
+      - name: Wait for a Mac
+        run: |
+          set -uo pipefail
+          api="repos/$GH_REPO/actions"
+          newest() { gh api "$api/workflows/build-engine.yml/runs?per_page=1" --jq '.workflow_runs[0].id // 0'; }
+
+          id=$(newest) || exit 1
+          status=none
+          if [ "$id" != 0 ]; then status=$(gh api "$api/runs/$id" --jq .status) || exit 1; fi
+          if [ "$status" = none ] || [ "$status" = completed ]; then
+            old=$id
+            gh workflow run build-engine.yml --ref "$BRANCH" || exit 1
+            for _ in $(seq 30); do
+              sleep 5
+              id=$(newest) || id=$old
+              [ "$id" != "$old" ] && break
+            done
+            [ "$id" != "$old" ] || { echo "::error::The build did not start"; exit 1; }
+          fi
+          echo "Watching https://github.com/$GH_REPO/actions/runs/$id"
+
+          tries=1
+          while :; do
+            sleep "${POLL:-60}"
+            info=$(gh api "$api/runs/$id/jobs?filter=latest" \
+              --jq '.jobs[0] | "\(.status) \(.conclusion) \(.steps | length)"') || continue
+            read -r status result steps <<< "$info"
+            [ "$status" = null ] && continue
+            echo "$(date -u +%H:%M) try $tries: $status, $steps steps"
+            if [ "${steps:-0}" -gt 0 ]; then
+              echo "::notice::A Mac picked it up on try $tries. Now watch Build engine."
+              exit 0
+            fi
+            if [ "$status" = completed ]; then
+              if [ "$tries" -ge 20 ]; then echo "::error::No Mac after 20 tries. Try again later."; exit 1; fi
+              sleep "${PAUSE:-120}"
+              if gh api -X POST "$api/runs/$id/rerun" > /dev/null; then
+                tries=$((tries + 1))
+                echo "No Mac came ($result). Trying again."
+                sleep "${PAUSE:-120}"
+              fi
+            fi
+          done
